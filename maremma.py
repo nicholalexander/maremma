@@ -1545,6 +1545,13 @@ def _detail_frame(a, ui, width, rows, spin, clock):
     return frame
 
 
+def error_frame(error, width, height):
+    """The simplest possible screen, for when building the real one failed."""
+    lines = [[(clip(" maremma hit an error and will retry:", width), "1;31")],
+             [(clip(" " + clean(error), width), "")]]
+    return (lines + [[("", "")]] * height)[:max(1, height)]
+
+
 def render(lines, color=True, pad_to=0):
     """Segments to strings. `pad_to` fills each line with spaces to that width."""
     out = []
@@ -1615,6 +1622,24 @@ def _raise_quit(*_):
     raise Quit()
 
 
+def focused_pane():
+    try:
+        return fetch_snapshot().get("focused_pane_id")
+    except Exception:
+        return None
+
+
+def jump_report(ok, out, label, target, focused):
+    """What to tell the user after a jump: only claim it if focus really moved."""
+    if not ok:
+        return f"could not go to {label}: {out}", "1;31"
+    if focused == target:
+        return "went to " + label, "32"
+    if focused is None:
+        return f"asked Herdr to go to {label}", "33"
+    return f"Herdr accepted the jump to {label}, but focus is on {focused}", "33"
+
+
 def perform(action, ui, now):
     """Carry out something the user asked for. Returns "quit" / "refresh" / None."""
     kind = action[0]
@@ -1626,10 +1651,9 @@ def perform(action, ui, now):
             ui.say("zoom failed: " + out, "1;31", now)
     elif kind == "jump":
         ok, out = run_herdr(["agent", "focus", action[1]])
-        if ok:
-            ui.say("went to " + ui.label(action[1]), "32", now)
-        else:
-            ui.say(f"could not go to {ui.label(action[1])}: {out}", "1;31", now)
+        message, style = jump_report(ok, out, ui.label(action[1]), action[1],
+                                     focused_pane() if ok else None)
+        ui.say(message, style, now)
     elif kind == "send":
         # Straight to Herdr's API as data: no shell, and no CLI to misread a leading dash.
         ok, out = api_call("agent.prompt", {"target": action[1], "text": action[2]})
@@ -1707,6 +1731,13 @@ def main(argv=None):
                 except Exception as exc:
                     error = f"{type(exc).__name__}: {exc}"
                     next_poll = max(next_poll, time.time() + interval)
+                    try:  # if drawing itself is what failed, say so instead of freezing
+                        size = shutil.get_terminal_size((72, 21))
+                        ui.targets = []
+                        screen.draw(render(error_frame(error, size.columns, size.lines),
+                                           pad_to=size.columns))
+                    except Exception:
+                        pass
 
                 watch = [wake_r] + ([screen.fd] if screen.fd is not None else [])
                 ready, _, _ = select.select(watch, [], [], max(0.0, next_poll - time.time()))

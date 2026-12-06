@@ -645,6 +645,18 @@ class SlowSourceTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("Error", message)
 
+    def test_jump_is_only_reported_when_focus_really_moved(self):
+        self.assertEqual(hw.jump_report(True, "", "alpha·p1", "w1:p1", "w1:p1"),
+                         ("went to alpha·p1", "32"))
+        message, style = hw.jump_report(True, "", "alpha·p1", "w1:p1", "w2:p9")
+        self.assertIn("but focus is on w2:p9", message)
+        self.assertNotIn("went to", message)
+        self.assertEqual(style, "33")
+        self.assertEqual(hw.jump_report(True, "", "alpha·p1", "w1:p1", None)[0],
+                         "asked Herdr to go to alpha·p1")
+        self.assertEqual(hw.jump_report(False, "agent not found", "alpha·p1", "w1:p1", None),
+                         ("could not go to alpha·p1: agent not found", "1;31"))
+
     def test_slow_sources_back_off_from_a_repo_that_times_out(self):
         slow = hw.SlowSources()
         slow.want({"/slow/repo"}, [])
@@ -746,6 +758,14 @@ class LayoutTests(unittest.TestCase):
             self.assertIn(clock, header, width)
             self.assertIn("1 blocked", header, width)
         self.assertIn("1 working", plain(draw(m, 120, 21, now=now))[0])
+
+    def test_error_frame_fits_any_pane(self):
+        for width, height in SIZES + ((1, 1),):
+            lines = hw.render(hw.error_frame("KeyError: 'boom' " * 20, width, height), color=False)
+            self.assertEqual(len(lines), height)
+            for line in lines:
+                self.assertLessEqual(hw.display_width(line), width)
+        self.assertIn("KeyError", "\n".join(hw.render(hw.error_frame("KeyError: x", 60, 5), False)))
 
     def test_renders_before_first_snapshot(self):
         frame = hw.build_frame(None, hw.UI(), 72, 21, 0, error="snapshot failed: no server")
