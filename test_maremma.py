@@ -889,13 +889,13 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(ws["agents"][0]["git"]["branch"], "side")  # the agent's own directory
         self.assertEqual(ws["busy_shells"], [("dev p2", "bun run dev")])
 
-    def with_transcript(self, records, mtime=None):
+    BASE = hw.parse_ts("2026-11-28T21:00:00.000Z")  # the timestamp rec() stamps on records
+
+    def with_transcript(self, records):
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
         path = os.path.join(d.name, "sess.jsonl")
         write_jsonl(path, records)
-        if mtime:
-            os.utime(path, (mtime, mtime))
         tracker = hw.Tracker()
         tracker.transcripts["sid"] = hw.Transcript(path)
         return tracker, path
@@ -931,9 +931,8 @@ class ModelTests(unittest.TestCase):
         tracker, _ = self.with_transcript([rec("user", "clean up"), rec("assistant", [
             {"type": "text", "text": "Removing the build dir."},
             {"type": "tool_use", "id": "t9", "name": "Bash",
-             "input": {"command": "rm -rf build", "description": "Delete build output"}}])],
-            mtime=1000.0)
-        m = hw.build_model(self.claude_snap("blocked"), tracker, 1040.0)
+             "input": {"command": "rm -rf build", "description": "Delete build output"}}])])
+        m = hw.build_model(self.claude_snap("blocked"), tracker, self.BASE + 40)
         row = self.row(m)
         self.assertEqual(row["status"], "blocked")
         self.assertEqual(row["details"][0][1], "waiting on you: Bash: Delete build output")
@@ -945,15 +944,37 @@ class ModelTests(unittest.TestCase):
 
     def test_silence_during_a_running_tool_is_not_an_alarm(self):
         tracker, _ = self.with_transcript([rec("user", "verify"), rec("assistant", [
-            {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "make"}}])],
-            mtime=1000.0)
-        m = hw.build_model(self.claude_snap(), tracker, 1400.0)
+            {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "make"}}])])
+        m = hw.build_model(self.claude_snap(), tracker, self.BASE + 400)
         row = self.row(m)
         self.assertEqual((row["quiet"], row["tool_running"]), (400.0, True))
         self.assertEqual(m["needs"], [])
-        text = "\n".join(plain(draw(m, 100, 12, now=1400.0)))
+        text = "\n".join(plain(draw(m, 100, 12, now=self.BASE + 400)))
         self.assertIn("tool 6m", text)
         self.assertNotIn("quiet", text)
+
+    def test_idle_time_ignores_a_touched_file(self):
+        # Session files get their mtime bumped with no new content. Idle time must
+        # come from the last dated record, not from the file's mtime.
+        tracker, path = self.with_transcript([rec("user", "go"), rec("assistant", [
+            {"type": "text", "text": "All done."}])])
+        os.utime(path, (self.BASE + 7190, self.BASE + 7190))
+        row = self.row(hw.build_model(self.claude_snap("idle"), tracker, self.BASE + 7200))
+        self.assertEqual(row["elapsed"], 7200.0)
+        os.utime(path, (self.BASE + 7250, self.BASE + 7250))
+        row = self.row(hw.build_model(self.claude_snap("idle"), tracker, self.BASE + 7260))
+        self.assertEqual(row["elapsed"], 7260.0)
+
+    def test_new_bytes_count_as_activity_even_without_a_timestamp(self):
+        tracker, path = self.with_transcript([rec("user", "go"), rec("assistant", [
+            {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "make"}}])])
+        hw.build_model(self.claude_snap(), tracker, self.BASE + 10)
+        write_jsonl(path, [{"type": "mode", "mode": "normal"}], mode="a")
+        os.utime(path, (self.BASE + 500, self.BASE + 500))
+        row = self.row(hw.build_model(self.claude_snap(), tracker, self.BASE + 560))
+        self.assertIsNone(row["quiet"])  # 60s since the write, not 560s since the record
+        row = self.row(hw.build_model(self.claude_snap(), tracker, self.BASE + 700))
+        self.assertEqual(row["quiet"], 200.0)
 
     def test_cache_time_left_counts_from_the_last_response(self):
         said = rec("assistant", [{"type": "text", "text": "Done."}],

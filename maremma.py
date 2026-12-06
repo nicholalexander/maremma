@@ -604,6 +604,9 @@ class Transcript:
         self.last_request = None  # time of the latest model response
         self.cache_ttl = None     # prompt-cache lifetime in seconds, when known
         self.seen_assistant = False
+        # When something was last written. Not the file's mtime: session files get
+        # touched without new content, which would make every idle agent look fresh.
+        self.activity = None
 
     def poll(self):
         try:
@@ -613,6 +616,8 @@ class Transcript:
         self.mtime = st.st_mtime
         if self.offset is None or st.st_size < self.offset:
             self._initial(st.st_size)
+            if self.activity is None:
+                self.activity = st.st_mtime  # nothing dated in the tail: best guess
             return
         if st.st_size == self.offset:
             return
@@ -621,6 +626,7 @@ class Transcript:
             data = f.read()
         self.offset += len(data)
         self._feed(data)
+        self.activity = max(self.activity or 0, st.st_mtime)  # real bytes arrived just now
 
     def _initial(self, size):
         """Read the tail, widening until it holds an assistant turn and a human prompt."""
@@ -662,6 +668,10 @@ class Transcript:
 
     def _record(self, rec):
         kind = rec.get("type")
+        if rec.get("timestamp"):
+            ts = parse_ts(rec["timestamp"])
+            if ts and ts > (self.activity or 0):
+                self.activity = ts
         if kind == "last-prompt":
             if rec.get("lastPrompt"):
                 self.last_prompt = tidy_prompt(rec["lastPrompt"])
@@ -1105,7 +1115,7 @@ def _agent_row(pane, name, tracker, now):
     live_subs = []
     if transcript:
         transcript.poll()
-        activity = transcript.mtime
+        activity = transcript.activity
         if subs:
             subs.scan(now)
             live_subs = subs.live
