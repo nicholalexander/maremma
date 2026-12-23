@@ -99,8 +99,9 @@ Every agent has a number at the start of its row.
 tab and pane, and Herdr marks a `done` agent as seen.
 
 **The detail view** shows one agent on the whole pane: model, context, cache time, git
-state of its directory, what you last said, what it last said, its subagents, and a
-live copy of its screen. `enter` goes to it, `↑` `↓` step through the other agents.
+state of its directory, what you last said, what it last said, its subagents, its
+workflow runs and background commands, and a live copy of its screen. `enter` goes to
+it, `↑` `↓` step through the other agents.
 
 **Prompting** opens an input line at the bottom that names the target, for example
 `→ mosswick·p1 ❯`. `enter` sends, `esc` cancels, `backspace` and `ctrl+u` edit. A
@@ -137,6 +138,8 @@ blank row for that.
 ━━ mother3  ⎇ main ±3 ↑2 ──────────────────────── 2 tabs · 7 shells
  3 ◌ waiting  10m  Sound design orchestration           432k  sound p3
       ◇ 2 subagents: sound-mix 30s, sound-fx 4m
+      ◆ level-review 9m · Verify · 1 running, 4 done: check level 3 20s
+      ▹ in background: Render the trailer 12m
       ▸ build-1 p5  bun run dev
 
 ── recent ─────────────────────────────────────────────────────────────
@@ -164,7 +167,8 @@ shell panes. `◂ viewing` marks the space you are looking at.
 
 - `⎇ main ±3 ↑2 ↓1` is the branch, the number of changed or untracked files, and
   commits ahead of and behind the upstream. It describes the directory most panes of
-  the space sit in. The detail view shows the agent's own directory.
+  the space sit in, or the next most common one if that is not a git repo. The pane
+  maremma runs in is not counted. The detail view shows the agent's own directory.
 - `▸ build-1 p5  bun run dev` lines list shell panes with a command running in the
   foreground. Idle shells are only counted.
 
@@ -175,13 +179,15 @@ agent name or pane label with the pane number.
 | State | Meaning | Time shown |
 |---|---|---|
 | `⠙ working` | the agent is in a turn | since the turn started |
-| `◌ waiting` | the main agent ended its turn; subagents or background tasks are still running | since the turn ended |
+| `◌ waiting` | the main agent ended its turn; subagents or a workflow are still running | since the turn ended |
 | `▲ blocked` | it needs an approval or an answer from you | since it stopped |
 | `✓ done` | finished, and you have not looked at it yet | since it finished |
 | `○ idle` | ready for input | since its last activity |
 | `? unknown` | Herdr cannot classify it | since its last activity |
 
-`waiting` is maremma's own reading. Herdr reports those agents as `working`.
+`waiting` is maremma's own reading. Herdr reports those agents as `working`. An agent
+whose only unfinished work is a background command counts as `done` or `idle` in Herdr;
+its `▹` line says the command is still running.
 
 **Detail lines.**
 
@@ -192,15 +198,22 @@ agent name or pane label with the pane number.
 | `↳` | the last thing it said |
 | `?` | what a blocked agent is waiting on you for |
 | `◇` | live subagents, each with the time since it last wrote anything |
+| `◆` | a workflow run: time since launch, current phase, agents running and finished, and the running agents |
+| `▹` | commands and monitors running in the background, each with the time since it started |
 | `❯` | the last thing you typed to it, including messages still queued |
 | `❯ ✉` | shown instead when only an agent-to-agent message is found |
+
+For a `waiting` agent, the work it is waiting on comes first. In the detail view each
+background command also shows the last line of its output, so a run that prints its
+progress can be followed from there.
 
 **Markers on the right of an agent line.**
 
 - `quiet 3m`: a working agent has written nothing for 90 seconds or more and no tool
   call is running. Yellow, then red after 5 minutes.
 - `tool 3m`: the same silence, but a tool call is still running. This is normal for a
-  long build or test run, so it stays dim.
+  long build or test run, so it stays dim. Tools that run on the API side, such as the
+  advisor or a web search, count too.
 - `cache 52m`: for an agent that is not working, the time left before its prompt
   cache expires. A prompt sent while the cache is warm is faster and cheaper. It turns
   yellow under 10 minutes and disappears when the cache is cold. It can differ from
@@ -213,8 +226,8 @@ make sense for sessions with a 1M-token window.
 **Recent.** State changes maremma has seen since it started, newest first: an agent
 starting (`+`), going back to work (`●`), blocking, finishing, going idle or closing
 (`×`), with how long it spent in the state before. `working` and `waiting` count as
-one state, and a change that reverses within 5 seconds is dropped. The log is kept in
-memory only.
+one state, and a change that reverses within 5 seconds is dropped. A new agent is
+logged once Herdr knows its state. The log is kept in memory only.
 
 **When the pane is short.** Rows go first to the header, the needs-you queue and one
 line per agent. Spare rows then go, in order, to the needs-you second lines, three
@@ -233,7 +246,9 @@ Once a second maremma:
    it finds an assistant turn and a human prompt;
 3. reads `<session-id>/subagents/*.meta.json` to list subagents not yet marked
    finished and active in the last 30 minutes;
-4. redraws the whole pane at its current size.
+4. for each workflow run the transcript says is live, reads what was added to
+   `<session-id>/subagents/workflows/<run-id>/journal.jsonl`;
+5. redraws the whole pane at its current size.
 
 A background thread adds the slower facts:
 
@@ -255,6 +270,16 @@ tick tries again.
 - Detail lines, cache time and context size need a Claude Code transcript. Other agent
   kinds (Codex, Gemini and so on) get the state line only, as does a Claude session
   Herdr has no session ID for.
+- Background commands and workflow runs are followed from their launch record to the
+  notice that they ended. If maremma starts after a launch that is already far back in
+  a long transcript, that task is missing until Claude Code next compacts the session.
+- Background work dies with the Claude Code process that started it. maremma learns of a
+  restart from the record left by a `SessionStart` hook that prints something, such as
+  the one in [herdr-skills](https://github.com/nicholalexander/herdr-skills). Herdr's
+  own hook is silent and leaves none. Without such a hook, a session resumed after a
+  restart can show old `▹` or `◆` lines.
+- The number of agents a workflow will still start is not recorded, so there is no
+  percentage or time left.
 - Herdr gives no timestamps. Times come from the transcripts, or from the moment
   maremma saw a state change. An agent with no transcript shows `—` until its state
   changes.
@@ -270,7 +295,7 @@ tick tries again.
 python3 -B -m unittest discover -s ~/work/maremma
 ```
 
-The tests cover input parsing, the key and mouse handling, transcript parsing, the
-event log, git and process parsing, and layout at several pane sizes in every view.
-They use temporary files and a local test socket, and do not need a running Herdr
-server.
+The tests cover input parsing, the key and mouse handling, transcript parsing,
+background tasks and workflow runs, the event log, git and process parsing, and layout
+at several pane sizes in every view. They use temporary files and a local test socket,
+and do not need a running Herdr server.

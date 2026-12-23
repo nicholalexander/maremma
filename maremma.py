@@ -11,8 +11,8 @@ Run it in any Herdr pane:
 It polls `herdr api snapshot` for spaces, panes and agent states, and reads
 each Claude Code session transcript (~/.claude/projects/*/<session>.jsonl)
 to show what the agent is doing: current tool, last prompt, context size,
-prompt-cache time left and live subagents. A background thread adds git state
-per space and what is running in shell panes.
+prompt-cache time left, live subagents, workflow runs and background commands. A
+background thread adds git state per space and what is running in shell panes.
 
 On its own it only watches. It acts on another pane only when you ask:
 jumping to an agent (a number key, `g` or a click) and sending it a prompt (`p`).
@@ -59,6 +59,7 @@ MAX_EVENT_ROWS = 8
 FLASH_S = 6
 MUTE_S = 0.8             # after a refused prompt, swallow typing until this long a pause
 MAX_INPUT_CHARS = 4000
+OUTPUT_TAIL = 4096       # how much of a background command's output to look at
 
 # Transcript record types that are large and carry nothing we display.
 SKIP_PREFIXES = (
@@ -77,6 +78,7 @@ SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 # Who gets extra detail lines first when the pane is short.
 PRIORITY = {"blocked": 0, "working": 1, "waiting": 2, "done": 3, "unknown": 4, "idle": 5}
 DIM, BOLD = "2", "1"
+INTERRUPTED = "[Request interrupted by user"  # Claude Code writes this as a user message
 
 
 # ---------------------------------------------------------------- text utils
@@ -192,8 +194,8 @@ def tidy_prompt(text):
 def is_human_prompt(text):
     """True for something a person typed, not a command wrapper or agent message."""
     text = str(text).lstrip()
-    return bool(text) and not text.startswith("<") and \
-        not text.startswith("Another Claude session sent a message")
+    return bool(text) and not text.startswith(
+        ("<", "Another Claude session sent a message", INTERRUPTED))
 
 
 def fmt_duration(seconds):
@@ -248,6 +250,9 @@ def summarize_tool(name, inp):
         qs = inp.get("questions") or [{}]
         first = qs[0] if isinstance(qs[0], dict) else {}
         return "asks: " + clean(first.get("question") or "")
+    if name == "ExitPlanMode":
+        title = snippet(inp.get("plan") or "")
+        return "plan to approve" + (": " + title if title else "")
     if name == "Skill":
         return f"Skill {clean(inp.get('skill') or '')}".strip()
     if name.startswith("mcp__"):
@@ -276,6 +281,10 @@ def describe_tool(name, inp):
                          (" [" + " / ".join(x for x in labels if x) + "]" if labels else ""))
         if parts:
             return " · ".join(parts)[:1500]
+    if name == "ExitPlanMode" and inp.get("plan"):
+        # Headings and blank lines go; the first lines of a plan say what it is for.
+        lines = [snippet(line) for line in str(inp["plan"]).splitlines()]
+        return "plan to approve: " + " · ".join(x for x in lines if x)[:1500]
     if name in ("Read", "Edit", "Write", "NotebookEdit"):
         path = inp.get("file_path") or inp.get("notebook_path")
         if path:
@@ -601,6 +610,8 @@ class Transcript:
         self.last_text = None     # first line of the latest thing it said
         self.last_text_full = None
         self.pending = {}         # tool_use_id -> (summary, detail), calls with no result yet
+        self.server_tool = None   # (tool_use_id, message id): a call running on the API side
+        self.tasks = {}           # task id -> background command, monitor or workflow run
         self.last_request = None  # time of the latest model response
         self.cache_ttl = None     # prompt-cache lifetime in seconds, when known
         self.seen_assistant = False
@@ -677,8 +688,14 @@ class Transcript:
                 self.last_prompt = tidy_prompt(rec["lastPrompt"])
             return
         if kind == "queue-operation":
+            # Read notices on every operation, not only "enqueue": a quick command can end
+            # before its launch is on record, and then only the later copy finds the task.
+            self._task_notice(rec.get("content"))
             if rec.get("operation") == "enqueue" and is_human_prompt(rec.get("content") or ""):
                 self.human_prompt = str(rec["content"]).strip()[:2000]
+            return
+        if kind == "attachment":
+            self._attachment(rec.get("attachment") or {}, parse_ts(rec.get("timestamp")))
             return
         if rec.get("isSidechain"):
             return
@@ -706,8 +723,15 @@ class Transcript:
                 self.cache_ttl = 3600
             elif int(created.get("ephemeral_5m_input_tokens") or 0) > 0:
                 self.cache_ttl = 300
+            if self.server_tool and self.server_tool[1] != msg.get("id"):
+                self.server_tool = None  # its message ended without a result: abandoned
             for block in content if isinstance(content, list) else []:
-                if block.get("type") == "text" and (block.get("text") or "").strip():
+                if block.get("type") == "server_tool_use":
+                    self.server_tool = (block.get("id"), msg.get("id"))
+                    self.event = ("tool", summarize_tool(block.get("name"), block.get("input")))
+                elif self.server_tool and block.get("tool_use_id") == self.server_tool[0]:
+                    self.server_tool = None
+                elif block.get("type") == "text" and (block.get("text") or "").strip():
                     text = snippet(block["text"])
                     if text:
                         self.last_text = text
@@ -719,13 +743,16 @@ class Transcript:
                     self.pending[block.get("id")] = (summary, detail)
                     self.event = ("tool", summary)
         elif kind == "user":
+            self.server_tool = None
             texts = []
             if isinstance(content, str):
                 texts = [content] if content.strip() else []
             else:
                 for block in content if isinstance(content, list) else []:
                     if block.get("type") == "tool_result":
-                        self.pending.pop(block.get("tool_use_id"), None)
+                        call = self.pending.pop(block.get("tool_use_id"), None)
+                        self._task_result(rec.get("toolUseResult"), call,
+                                          parse_ts(rec.get("timestamp")))
                         self.turn_end = None
                     elif block.get("type") == "text":
                         texts.append(block.get("text") or "")
@@ -733,10 +760,68 @@ class Transcript:
                 ts = parse_ts(rec.get("timestamp"))
                 if ts:
                     self.turn_start = ts
-                self.turn_end = None
+                # An interrupt is written as a message, but it ends the turn.
+                self.turn_end = ts if texts[0].startswith(INTERRUPTED) else None
                 self.pending.clear()
+                self._task_notice(texts[0])
                 if is_human_prompt(texts[0]):
                     self.human_prompt = str(texts[0]).strip()[:2000]
+
+    # ---- background work: it outlives the call that started it, so it is tracked from
+    # the launch result to a notice saying it ended (or to the TaskStop that ended it).
+
+    def _task_result(self, result, call, ts):
+        """Pick a launch or a stop out of a tool call's structured result."""
+        if not isinstance(result, dict):
+            return
+        name = re.sub(r"^(Bash|Monitor|Workflow): ", "", call[0]) if call else ""
+        if result.get("backgroundTaskId"):
+            self._task_start(result["backgroundTaskId"], "command", name, ts,
+                             output=result.get("backgroundOutputPath"))
+        elif result.get("taskType") == "local_workflow" and result.get("taskId"):
+            self._task_start(result["taskId"], "workflow", result.get("workflowName") or name,
+                             ts, run=result.get("runId"))
+        elif result.get("taskId") and "persistent" in result:
+            limit = None if result["persistent"] else result.get("timeoutMs")
+            self._task_start(result["taskId"], "monitor", name, ts,
+                             until=ts + limit / 1000 if ts and limit else None)
+        elif result.get("task_id") and str(result.get("message")).startswith("Successfully stopped"):
+            self.tasks.pop(result["task_id"], None)
+
+    def _task_start(self, task_id, kind, name, ts, run=None, output=None, until=None):
+        self.tasks[task_id] = {"kind": kind, "name": clean(name) or kind, "since": ts,
+                               "run": run, "output": output, "until": until}
+
+    def _task_notice(self, text):
+        """Drop a task when a notification says it ended. Progress notices have no status."""
+        text = str(text or "").lstrip()
+        if not text.startswith("<task-notification>"):
+            return
+        head = text.split("<summary>")[0]
+        task = re.search(r"<task-id>([\w-]+)</task-id>", head)
+        if task and re.search(r"<status>(completed|failed|killed|stopped)</status>", head):
+            self.tasks.pop(task.group(1), None)
+
+    def _attachment(self, att, ts):
+        if att.get("hookName") in ("SessionStart:startup", "SessionStart:resume"):
+            self.tasks.clear()  # a new Claude Code process: the old one's tasks died with it
+        elif att.get("type") == "queued_command":
+            self._task_notice(att.get("prompt"))
+        elif att.get("type") == "task_status" and att.get("taskId"):
+            # Written after a compaction; also recovers a launch from before our tail.
+            if att.get("status") != "running":
+                self.tasks.pop(att["taskId"], None)
+            elif att["taskId"] not in self.tasks:
+                flow = att.get("workflow") or {}
+                kind = {"local_bash": "command", "local_workflow": "workflow"}.get(
+                    att.get("taskType"))
+                if kind:
+                    self._task_start(att["taskId"], kind,
+                                     flow.get("name") or att.get("description") or "", ts,
+                                     run=flow.get("runId"), output=att.get("outputFilePath"))
+
+    def live_tasks(self, now):
+        return [t for t in self.tasks.values() if not t["until"] or now < t["until"]]
 
 
 class Subagents:
@@ -777,6 +862,67 @@ class Subagents:
         self.live = live
 
 
+class WorkflowRun:
+    """Progress of one workflow run, from <session>/subagents/workflows/<run>/.
+
+    Its journal has a "started" and later a "result" record per agent. The agents'
+    meta files are no use here: they are never marked finished.
+    """
+
+    def __init__(self, path):
+        self.dir = path
+        self.offset = 0
+        self.buf = b""
+        self.running = {}   # agent id -> (label, phase)
+        self.done = 0
+        self.phase = ""
+
+    def scan(self):
+        try:
+            with open(os.path.join(self.dir, "journal.jsonl"), "rb") as f:
+                f.seek(self.offset)
+                data = f.read()
+        except OSError:
+            return
+        self.offset += len(data)
+        lines = (self.buf + data).split(b"\n")
+        self.buf = lines.pop()
+        for line in lines:
+            try:
+                rec = json.loads(line)
+                kind, agent = rec.get("type"), rec.get("agentId")
+            except (ValueError, AttributeError):
+                continue
+            if kind == "started" and agent:
+                self.running[agent] = clean(rec.get("label") or "agent")
+                self.phase = clean(rec.get("phase") or "") or self.phase
+            elif kind != "started" and self.running.pop(agent, None):
+                self.done += 1
+
+    def agents(self):
+        """[(label, last write)] of the running agents, most recently active first."""
+        out = []
+        for agent, label in self.running.items():
+            try:
+                out.append((label, os.stat(os.path.join(self.dir, f"agent-{agent}.jsonl")).st_mtime))
+            except OSError:
+                continue  # started, but it has written nothing yet
+        return sorted(out, key=lambda item: -item[1])
+
+
+def last_output_line(path):
+    """Last non-blank line of a background command's output file, or ""."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(max(0, os.fstat(f.fileno()).st_size - OUTPUT_TAIL))
+            text = f.read(OUTPUT_TAIL).decode("utf-8", "ignore")
+    except (OSError, TypeError, ValueError):
+        return ""
+    text = re.sub(r"\x1b(\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])", "", text)
+    lines = [clean(line) for line in re.split(r"[\r\n]+", text)]
+    return next((line for line in reversed(lines) if line), "")[:300]
+
+
 class Tracker:
     """State that outlives a single poll: transcripts, subagents, timers, event log."""
 
@@ -784,6 +930,7 @@ class Tracker:
         self.transcripts = {}   # session id -> Transcript | None
         self.lookup_at = {}     # session id -> last failed lookup time
         self.subagents = {}     # session id -> Subagents
+        self.runs = {}          # workflow run directory -> WorkflowRun
         self.status = {}        # pane id -> (herdr status, changed_at | None)
         self.shown = {}         # pane id -> {"cls", "since", "ws", "tag", "title"}
         self.events = collections.deque(maxlen=MAX_EVENTS)
@@ -808,6 +955,21 @@ class Tracker:
                 self.subagents[sid] = Subagents(path)
         return self.transcripts[sid], self.subagents.get(sid)
 
+    def background(self, transcript, now):
+        """Live background work of a session, with workflow progress filled in."""
+        out = []
+        for task in transcript.live_tasks(now):
+            task = dict(task, age=now - task["since"] if task["since"] else None)
+            if task["run"] and re.fullmatch(r"[\w-]+", str(task["run"])):
+                path = os.path.join(transcript.path[: -len(".jsonl")], "subagents",
+                                    "workflows", task["run"])
+                run = self.runs.setdefault(path, WorkflowRun(path))
+                run.scan()
+                task.update(phase=run.phase, done=run.done, running=len(run.running),
+                            agents=run.agents())
+            out.append(task)
+        return out
+
     def changed_at(self, pane_id, status, now):
         """When we saw this pane enter its current state (None if before we started)."""
         prev = self.status.get(pane_id)
@@ -826,9 +988,14 @@ class Tracker:
         info = {"cls": cls, "since": now, "ws": row["ws"], "tag": row["tag"],
                 "title": row["title"]}
         if prev is None:
+            info["starting"] = self.primed and cls == "unknown"
             self.shown[row["pane_id"]] = info
-            if self.primed:  # an agent that started after we did
+            if self.primed and cls != "unknown":  # an agent that started after we did
                 self._log(row["pane_id"], info, None, cls, None, now)
+            return
+        if prev.get("starting") and cls != "unknown":  # now we know what it started as
+            self._log(row["pane_id"], info, None, cls, None, now)
+            self.shown[row["pane_id"]] = info
             return
         prev.update(ws=row["ws"], tag=row["tag"], title=row["title"])
         if prev["cls"] == cls:
@@ -842,6 +1009,8 @@ class Tracker:
     def forget(self, live_panes, now):
         for pane_id in [p for p in self.shown if p not in live_panes]:
             prev = self.shown.pop(pane_id)
+            if prev.get("starting"):
+                continue  # gone before it was ever logged
             self._log(pane_id, prev, prev["cls"], "gone", now - prev["since"], now)
         for pane_id in [p for p in self.status if p not in live_panes]:
             del self.status[pane_id]
@@ -1050,9 +1219,9 @@ def build_model(snap, tracker, now, slow=None, own_pane=None):
                 if cwd:
                     agent_cwds.append(cwd)
             else:
-                if cwd:
-                    other_cwds.append(cwd)
-                if pane_id != own_pane:
+                if pane_id != own_pane:  # where maremma itself runs says nothing
+                    if cwd:
+                        other_cwds.append(cwd)
                     want_panes.append(pane_id)
                     if shells.get(pane_id):
                         tag = " ".join(x for x in (pane.get("label"), pane_id.split(":")[-1]) if x)
@@ -1112,15 +1281,17 @@ def _agent_row(pane, name, tracker, now):
     transcript, subs = tracker.transcript_for(pane, now)
 
     activity = None
-    live_subs = []
+    live_subs, tasks, flow_agents = [], [], []
     if transcript:
         transcript.poll()
         activity = transcript.activity
         if subs:
             subs.scan(now)
             live_subs = subs.live
-            for _, mtime in live_subs:
-                activity = max(activity or 0, mtime)
+        tasks = tracker.background(transcript, now)
+        flow_agents = [a for t in tasks for a in t.get("agents") or ()]
+        for _, mtime in live_subs + flow_agents:
+            activity = max(activity or 0, mtime)
 
     # Herdr reports "working" while background subagents or tasks run, even after
     # the main agent has ended its turn. Call that out as "waiting".
@@ -1135,7 +1306,7 @@ def _agent_row(pane, name, tracker, now):
     else:
         start = changed or activity
     quiet = None
-    watch_quiet = status == "working" or (status == "waiting" and live_subs)
+    watch_quiet = status == "working" or (status == "waiting" and (live_subs or flow_agents))
     if watch_quiet and activity and now - activity >= QUIET_WARN_S:
         quiet = now - activity
 
@@ -1158,15 +1329,17 @@ def _agent_row(pane, name, tracker, now):
                 details.append(("⚙" if event[0] == "tool" else "✎", event[1], ""))
         elif transcript.last_text:
             details.append(("↳", transcript.last_text, DIM if status == "idle" else ""))
-        if live_subs:
-            listed = ", ".join(f"{n} {fmt_duration(now - m)}" for n, m in live_subs)
-            plural = "s" if len(live_subs) != 1 else ""
-            details.append(("◇", f"{len(live_subs)} subagent{plural}: {listed}", "36"))
-        if status == "waiting" and live_subs:
-            details.insert(0, details.pop())  # what it is waiting on comes first
+        behind = _behind_details(live_subs, tasks, now)
+        # What a waiting agent is waiting on comes first.
+        details = behind + details if status == "waiting" else details + behind
         prompt = transcript.human_prompt or transcript.last_prompt
         if prompt:
             details.append(("❯", clean(prompt)[:400], DIM))
+
+    if status == "blocked" and not waiting_detail:
+        # No transcript yet, or nothing pending in it: a startup dialog such as folder trust.
+        waiting_detail = "a dialog on its screen"
+        details.insert(0, ("?", "waiting on you: " + waiting_detail, STYLE["blocked"]))
 
     tag = " ".join(x for x in (name or pane.get("label"), pane_id.split(":")[-1]) if x)
     return {
@@ -1178,7 +1351,7 @@ def _agent_row(pane, name, tracker, now):
         "tag": tag,
         "elapsed": (now - start) if start else None,
         "quiet": quiet,
-        "tool_running": bool(transcript and transcript.pending),
+        "tool_running": bool(transcript and (transcript.pending or transcript.server_tool)),
         "ctx": fmt_tokens(transcript.ctx_tokens) if transcript else "",
         "ctx_tokens": (transcript.ctx_tokens or 0) if transcript else 0,
         "model": _short_model(transcript.model) if transcript else "",
@@ -1189,9 +1362,38 @@ def _agent_row(pane, name, tracker, now):
         "said_full": (transcript.last_text_full or "") if transcript else "",
         "waiting_detail": waiting_detail,
         "subs": [(n, now - m) for n, m in live_subs],
+        "tasks": tasks,
         "cwd": pane.get("foreground_cwd") or pane.get("cwd"),
         "git": None,
     }
+
+
+def _behind_details(live_subs, tasks, now):
+    """Detail lines for work going on behind the main agent."""
+    def aged(items):
+        return ", ".join(f"{n} {fmt_duration(now - m)}" for n, m in items)
+
+    out = []
+    if live_subs:
+        plural = "s" if len(live_subs) != 1 else ""
+        out.append(("◇", f"{len(live_subs)} subagent{plural}: {aged(live_subs)}", "36"))
+    for t in tasks:
+        if t["kind"] == "workflow":
+            text = f"{t['name']} {fmt_duration(t['age'])} · {_progress(t)}"
+            out.append(("◆", text + (f": {aged(t['agents'])}" if t.get("agents") else ""), "36"))
+    other = [t for t in tasks if t["kind"] != "workflow"]
+    if other:
+        listed = ", ".join(f"{t['name']} {fmt_duration(t['age'])}" for t in other)
+        out.append(("▹", f"in background: {listed}", "36"))
+    return out
+
+
+def _progress(task):
+    """'Verify · 3 running, 5 done' for a workflow run."""
+    if not task.get("running") and not task.get("done"):
+        return "starting"
+    counts = f"{task['running']} running, {task['done']} done"
+    return f"{task['phase']} · {counts}" if task.get("phase") else counts
 
 
 def _short_model(model):
@@ -1368,7 +1570,7 @@ def build_frame(model, ui, width, height, now, tick=0, error=None, latency=None)
     clock = datetime.fromtimestamp(now).strftime("%H:%M:%S")
     row = ui.rows.get(ui.selected) if ui.view == "detail" else None
     if row:
-        frame = _detail_frame(row, ui, width, height - 1, spin, clock)
+        frame = _detail_frame(row, ui, width, height - 1, spin, clock, now)
         hints = "esc back · enter go · p prompt · ↑↓ other agents"
     else:
         frame = _list_frame(model, ui, width, height - 1, spin, clock)
@@ -1485,7 +1687,7 @@ def _list_frame(model, ui, width, rows, spin, clock):
     return frame
 
 
-def _detail_frame(a, ui, width, rows, spin, clock):
+def _detail_frame(a, ui, width, rows, spin, clock, now):
     """One agent, full pane: what you said, what it said, and its live screen."""
     frame = Frame()
     jump = ("jump", a["pane_id"])
@@ -1528,6 +1730,21 @@ def _detail_frame(a, ui, width, rows, spin, clock):
         sections.append((f"subagents ({len(a['subs'])})",
                          [clip(f"◇ {name}  {fmt_duration(age)} ago", inner)
                           for name, age in a["subs"][:6]], "36"))
+    for t in a.get("tasks") or []:
+        if t["kind"] == "workflow":
+            sections.append((f"workflow {t['name']}", [clip(
+                f"◆ {_progress(t)} · started {fmt_duration(t['age'])} ago", inner)] + [
+                clip(f"◇ {name}  {fmt_duration(now - mtime)} ago", inner)
+                for name, mtime in (t.get("agents") or [])[:6]], "36"))
+    other = [t for t in a.get("tasks") or [] if t["kind"] != "workflow"]
+    if other:
+        lines = []
+        for t in other[:4]:
+            lines.append(clip(f"▹ {t['name']}  {fmt_duration(t['age'])}", inner))
+            output = last_output_line(t["output"]) if t.get("output") else ""
+            if output:
+                lines.append(clip("  " + output, inner))
+        sections.append((f"in background ({len(other)})", lines, "36"))
     for title, lines, s_style in sections:
         if not lines or rows - len(frame.lines) < 2:
             continue

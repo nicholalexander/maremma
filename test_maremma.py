@@ -85,6 +85,14 @@ class TextTests(unittest.TestCase):
         self.assertEqual(asked, "Which db? [sqlite / postgres]")
         self.assertEqual(hw.describe_tool("Mystery", None), "Mystery")
 
+    def test_plan_approval_says_which_plan(self):
+        plan = {"plan": "# Speed up the parser\n\n## Context\n\nIt is slow on large files."}
+        self.assertEqual(hw.summarize_tool("ExitPlanMode", plan),
+                         "plan to approve: Speed up the parser")
+        self.assertEqual(hw.describe_tool("ExitPlanMode", plan), "plan to approve: Speed up "
+                         "the parser · Context · It is slow on large files.")
+        self.assertEqual(hw.describe_tool("ExitPlanMode", {}), "plan to approve")
+
     def test_snippet_takes_first_meaningful_line(self):
         self.assertEqual(hw.snippet("\n\n## **Done** with `x`\nmore"), "Done with x")
 
@@ -531,6 +539,166 @@ class TranscriptTests(unittest.TestCase):
         self.assertIsNone(t.mtime)
 
 
+def launch_command(task="b1", output=None):
+    """The two records Claude Code writes when a command goes to the background."""
+    return [rec("assistant", [{"type": "tool_use", "id": "tc" + task, "name": "Bash", "input": {
+                "command": "make docs", "description": "Build the docs",
+                "run_in_background": True}}]),
+            rec("user", [{"type": "tool_result", "tool_use_id": "tc" + task, "content": "ok"}],
+                toolUseResult={"stdout": "", "backgroundTaskId": task,
+                               "backgroundOutputPath": output})]
+
+
+def launch_workflow(task="w1", run="wf_1-a"):
+    return [rec("assistant", [{"type": "tool_use", "id": "tw" + task, "name": "Workflow",
+                               "input": {"script": "…"}}]),
+            rec("user", [{"type": "tool_result", "tool_use_id": "tw" + task, "content": "ok"}],
+                toolUseResult={"status": "async_launched", "taskType": "local_workflow",
+                               "taskId": task, "runId": run, "workflowName": "nightly-checks"})]
+
+
+def notice(task, status=None):
+    body = f"<task-notification>\n<task-id>{task}</task-id>\n"
+    if status:
+        body += f"<status>{status}</status>\n"
+    return {"type": "queue-operation", "operation": "enqueue",
+            "content": body + "<summary>x</summary>\n</task-notification>"}
+
+
+def write_journal(run_dir, records, writes=None):
+    """A workflow run directory: its journal, and agent logs last written at given times."""
+    os.makedirs(run_dir, exist_ok=True)
+    write_jsonl(os.path.join(run_dir, "journal.jsonl"), records, mode="a")
+    for agent, when in (writes or {}).items():
+        log = os.path.join(run_dir, f"agent-{agent}.jsonl")
+        open(log, "w").close()
+        os.utime(log, (when, when))
+
+
+class BackgroundTaskTests(unittest.TestCase):
+    def feed(self, *records):
+        t = hw.Transcript("/nonexistent.jsonl")
+        for r in records:
+            t._record(r)
+        return t
+
+    def names(self, t, now=0):
+        return [(task["kind"], task["name"]) for task in t.live_tasks(now)]
+
+    def test_command_and_workflow_live_from_launch_to_notice(self):
+        t = self.feed(rec("user", "go"), *launch_command(), *launch_workflow())
+        self.assertEqual(self.names(t), [("command", "Build the docs"),
+                                         ("workflow", "nightly-checks")])
+        self.assertEqual(t.tasks["w1"]["run"], "wf_1-a")
+        t._record(notice("b1"))  # a progress notice carries no status
+        self.assertEqual(len(t.tasks), 2)
+        t._record(notice("b1", "failed"))
+        t._record(notice("w1", "completed"))
+        self.assertEqual(t.tasks, {})
+
+    def test_notice_delivered_as_a_message_also_ends_the_task(self):
+        t = self.feed(*launch_command(), rec("user", notice("b1", "killed")["content"]))
+        self.assertEqual(t.tasks, {})
+        self.assertIsNone(t.human_prompt)
+
+    def test_command_that_ends_before_its_launch_is_recorded(self):
+        early = notice("b1", "completed")
+        call, result = launch_command()
+        for late in (dict(early, operation="remove"),
+                     {"type": "attachment", "attachment": {"type": "queued_command",
+                                                           "prompt": early["content"]}}):
+            t = self.feed(call, early, result)
+            self.assertIn("b1", t.tasks)
+            t._record(late)
+            self.assertEqual(t.tasks, {})
+
+    def test_a_status_quoted_in_the_summary_does_not_end_the_task(self):
+        t = self.feed(*launch_command())
+        t._task_notice("<task-notification><task-id>b1</task-id><summary>saw "
+                       "<status>completed</status></summary></task-notification>")
+        self.assertIn("b1", t.tasks)
+
+    def test_stopped_task_is_dropped(self):
+        t = self.feed(*launch_command(), rec("user", [
+            {"type": "tool_result", "tool_use_id": "x", "content": "ok"}],
+            toolUseResult={"message": "Successfully stopped task: b1 (make docs)",
+                           "task_id": "b1", "task_type": "local_bash"}))
+        self.assertEqual(t.tasks, {})
+
+    def test_monitor_expires(self):
+        t = self.feed(rec("assistant", [{"type": "tool_use", "id": "m", "name": "Monitor",
+                                         "input": {"description": "deploy finished"}}]),
+                      rec("user", [{"type": "tool_result", "tool_use_id": "m", "content": "ok"}],
+                          toolUseResult={"taskId": "m1", "timeoutMs": 60000,
+                                         "persistent": False}))
+        self.assertEqual(self.names(t, ModelTests.BASE + 59), [("monitor", "deploy finished")])
+        self.assertEqual(self.names(t, ModelTests.BASE + 61), [])
+
+    def test_restart_clears_tasks_and_compaction_keeps_them(self):
+        def attach(**att):
+            return {"type": "attachment", "attachment": att,
+                    "timestamp": "2026-11-28T21:05:00.000Z"}
+        t = self.feed(*launch_command(), attach(hookName="SessionStart:compact"))
+        self.assertIn("b1", t.tasks)
+        t._record(attach(type="task_status", taskId="w9", taskType="local_workflow",
+                         status="running", workflow={"name": "sweep", "runId": "wf_9-z"}))
+        self.assertEqual(self.names(t)[-1], ("workflow", "sweep"))  # launched before our tail
+        t._record(attach(type="task_status", taskId="b1", taskType="local_bash",
+                         status="completed"))
+        self.assertEqual(self.names(t), [("workflow", "sweep")])
+        t._record(attach(hookName="SessionStart:startup"))
+        self.assertEqual(t.tasks, {})
+
+    def test_interrupt_ends_the_turn_and_is_not_your_last_prompt(self):
+        t = self.feed(rec("user", "build it"),
+                      rec("user", [{"type": "text",
+                                    "text": "[Request interrupted by user for tool use]"}]))
+        self.assertEqual(t.human_prompt, "build it")
+        self.assertIsNotNone(t.turn_end)
+
+    def test_abandoned_server_tool_does_not_hide_a_later_silence(self):
+        first = rec("assistant", [{"type": "server_tool_use", "id": "s1", "name": "advisor"}])
+        first["message"]["id"] = "m1"
+        retry = rec("assistant", [{"type": "text", "text": "Trying again."}])
+        retry["message"]["id"] = "m2"
+        t = self.feed(first)
+        self.assertIsNotNone(t.server_tool)
+        t._record(retry)
+        self.assertIsNone(t.server_tool)
+
+
+class WorkflowRunTests(unittest.TestCase):
+    def test_progress_follows_the_journal_as_it_grows(self):
+        with tempfile.TemporaryDirectory() as d:
+            run = hw.WorkflowRun(os.path.join(d, "wf_1-a"))
+            run.scan()  # nothing there yet
+            self.assertEqual((run.running, run.done, run.agents()), ({}, 0, []))
+            write_journal(run.dir, [
+                {"type": "launched"},
+                {"type": "started", "agentId": "a1", "label": "one", "phase": "Find"},
+                {"type": "started", "agentId": "a2", "label": "two", "phase": "Find"}],
+                {"a1": 100, "a2": 200})
+            run.scan()
+            self.assertEqual(run.agents(), [("two", 200.0), ("one", 100.0)])
+            write_journal(run.dir, [
+                {"type": "result", "agentId": "a1", "result": {}},
+                {"type": "result", "agentId": "a1", "result": {}},
+                {"type": "started", "agentId": "a3", "label": "three", "phase": "Verify"}])
+            with open(os.path.join(run.dir, "journal.jsonl"), "a") as f:
+                f.write('not json\n[1]\n{"type":"result","agen')  # garbage, then half a line
+            run.scan()
+            self.assertEqual((run.phase, run.done, len(run.running)), ("Verify", 1, 2))
+            self.assertEqual(run.agents(), [("two", 200.0)])  # "three" has no log yet
+
+    def test_last_output_line(self):
+        self.assertEqual(hw.last_output_line("/nonexistent"), "")
+        self.assertEqual(hw.last_output_line(None), "")
+        with tempfile.NamedTemporaryFile("w", delete=False) as f:
+            f.write("x" * 10000 + "\n 10%\r 55%\r\n\n")
+        self.addCleanup(os.unlink, f.name)
+        self.assertEqual(hw.last_output_line(f.name), "55%")
+
+
 class SubagentTests(unittest.TestCase):
     def test_only_unfinished_recent_subagents_are_live(self):
         with tempfile.TemporaryDirectory() as d:
@@ -896,18 +1064,34 @@ class ModelTests(unittest.TestCase):
     def test_slow_sources_feed_git_and_busy_shells_and_learn_what_to_watch(self):
         slow = hw.SlowSources()
         tracker = hw.Tracker()
-        hw.build_model(self.SNAP, tracker, 100.0, slow, own_pane="w1:p3")
+        base = json.loads(json.dumps(self.SNAP))
+        base["panes"].append({"pane_id": "w1:p4", "workspace_id": "w1", "cwd": "/repo",
+                              "agent_status": "unknown"})
+        hw.build_model(base, tracker, 100.0, slow, own_pane="w1:p3")
         self.assertEqual(slow.cwds, ("/repo", "/repo/sub"))
-        self.assertEqual(slow.panes, ("w1:p2",))  # never our own pane
+        self.assertEqual(slow.panes, ("w1:p2", "w1:p4"))  # never our own pane
         slow.git = {"/repo": {"branch": "main", "ahead": 0, "behind": 0, "changed": 1,
                               "untracked": 0},
                     "/repo/sub": {"branch": "side", "ahead": 0, "behind": 0, "changed": 0,
                                   "untracked": 0}}
         slow.shells = {"w1:p2": "bun run dev", "w1:p3": "python3 maremma.py"}
-        ws = hw.build_model(self.SNAP, tracker, 101.0, slow, own_pane="w1:p3")["workspaces"][0]
+        ws = hw.build_model(base, tracker, 101.0, slow, own_pane="w1:p3")["workspaces"][0]
         self.assertEqual(ws["git"]["branch"], "main")          # where most panes sit
         self.assertEqual(ws["agents"][0]["git"]["branch"], "side")  # the agent's own directory
         self.assertEqual(ws["busy_shells"], [("dev p2", "bun run dev")])
+
+    def test_space_git_state_ignores_the_directory_maremma_runs_in(self):
+        slow = hw.SlowSources()
+        snap = json.loads(json.dumps(self.SNAP))
+        snap["panes"] = [dict(snap["panes"][0], cwd="/home"),
+                         dict(snap["panes"][1], cwd="/home"),
+                         dict(snap["panes"][2], cwd="/repo")]
+        slow.git = {"/home": None, "/repo": {"branch": "main", "ahead": 0, "behind": 0,
+                                             "changed": 7, "untracked": 0}}
+        ws = hw.build_model(snap, hw.Tracker(), 100.0, slow, own_pane="w1:p3")["workspaces"][0]
+        self.assertIsNone(ws["git"])
+        self.assertEqual(ws["shells"], 2)
+        self.assertEqual(slow.cwds, ("/home",))
 
     BASE = hw.parse_ts("2026-11-28T21:00:00.000Z")  # the timestamp rec() stamps on records
 
@@ -962,6 +1146,14 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(m["needs"][0]["why"],
                          "waiting on you: Delete build output — $ rm -rf build")
 
+    def test_blocked_agent_with_no_transcript_points_at_its_screen(self):
+        # A new agent can stop at a startup dialog (folder trust) before it has a session.
+        snap = json.loads(json.dumps(self.SNAP))
+        snap["panes"][0]["agent_status"] = "blocked"
+        m = hw.build_model(snap, hw.Tracker(), 100.0)
+        self.assertEqual(self.row(m)["details"][0][1], "waiting on you: a dialog on its screen")
+        self.assertEqual(m["needs"][0]["why"], "waiting on you: a dialog on its screen")
+
     def test_silence_during_a_running_tool_is_not_an_alarm(self):
         tracker, _ = self.with_transcript([rec("user", "verify"), rec("assistant", [
             {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "make"}}])])
@@ -972,6 +1164,67 @@ class ModelTests(unittest.TestCase):
         text = "\n".join(plain(draw(m, 100, 12, now=self.BASE + 400)))
         self.assertIn("tool 6m", text)
         self.assertNotIn("quiet", text)
+
+    def test_silence_during_a_server_side_tool_is_not_an_alarm(self):
+        call = rec("assistant", [{"type": "server_tool_use", "id": "s1", "name": "advisor",
+                                  "input": {}}])
+        call["message"]["id"] = "m1"
+        tracker, path = self.with_transcript([rec("user", "design it"), call])
+        m = hw.build_model(self.claude_snap(), tracker, self.BASE + 400)
+        row = self.row(m)
+        self.assertEqual((row["quiet"], row["tool_running"]), (400.0, True))
+        self.assertEqual(row["details"][0][:2], ("⚙", "advisor"))
+        self.assertEqual(m["needs"], [])
+        answer = rec("assistant", [{"type": "advisor_tool_result", "tool_use_id": "s1",
+                                    "content": {}}])
+        answer["message"]["id"] = "m1"
+        write_jsonl(path, [answer], mode="a")
+        os.utime(path, (self.BASE + 401, self.BASE + 401))
+        m = hw.build_model(self.claude_snap(), tracker, self.BASE + 800)
+        self.assertFalse(self.row(m)["tool_running"])
+        self.assertEqual([n["kind"] for n in m["needs"]], ["quiet"])  # now it is a real silence
+
+    def test_waiting_agent_shows_its_workflow_and_background_commands(self):
+        done = rec("assistant", [{"type": "text", "text": "Both are running."}])
+        done["message"]["stop_reason"] = "end_turn"
+        tracker, path = self.with_transcript([rec("user", "go"), *launch_workflow(),
+                                              *launch_command(), done])
+        run = os.path.join(path[:-6], "subagents", "workflows", "wf_1-a")
+        write_journal(run, [
+            {"type": "launched"},
+            {"type": "started", "agentId": "a1", "label": "check parser", "phase": "Check"},
+            {"type": "started", "agentId": "a2", "label": "check lexer", "phase": "Check"},
+            {"type": "result", "agentId": "a1", "result": {}}],
+            {"a1": self.BASE + 50, "a2": self.BASE + 190})
+        row = self.row(hw.build_model(self.claude_snap(), tracker, self.BASE + 200))
+        self.assertEqual(row["status"], "waiting")
+        self.assertIsNone(row["quiet"])  # a workflow agent wrote something 10s ago
+        self.assertEqual([g for g, _, _ in row["details"]], ["◆", "▹", "↳", "❯"])
+        self.assertEqual(row["details"][0][1],
+                         "nightly-checks 3m · Check · 1 running, 1 done: check lexer 10s")
+        self.assertEqual(row["details"][1][1], "in background: Build the docs 3m")
+        # a workflow whose agents have all gone silent is worth a marker
+        row = self.row(hw.build_model(self.claude_snap(), tracker, self.BASE + 600))
+        self.assertEqual(row["quiet"], 410.0)
+
+    def test_background_work_is_in_the_detail_view_with_its_last_output(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".output", delete=False) as f:
+            f.write("page 1\n\x1b[32mpage 41 of 90\x1b[0m\r\n\n")
+        self.addCleanup(os.unlink, f.name)
+        tracker, _ = self.with_transcript([rec("user", "go"), *launch_workflow(),
+                                           *launch_command(output=f.name)])
+        m = hw.build_model(self.claude_snap(), tracker, self.BASE + 60)
+        ui = hw.UI()
+        ui.sync(m, 0)
+        ui.view, ui.selected = "detail", "w1:p1"
+        text = "\n".join(hw.render(hw.build_frame(m, ui, 80, 40, self.BASE + 60).lines,
+                                   color=False))
+        self.assertIn("workflow nightly-checks", text)
+        self.assertIn("◆ starting", text)
+        self.assertIn("in background (1)", text)
+        self.assertIn("▹ Build the docs  1m", text)
+        self.assertIn("page 41 of 90", text)
+        self.assertNotIn("\x1b", text)
 
     def test_idle_time_ignores_a_touched_file(self):
         # Session files get their mtime bumped with no new content. Idle time must
@@ -1068,6 +1321,16 @@ class EventLogTests(unittest.TestCase):
         self.tracker.forget(set(), 500.0)
         self.assertEqual(self.log()[-1], ("working", "gone", 500.0))
         self.assertEqual(self.tracker.shown, {})
+
+    def test_new_agent_is_logged_once_its_state_is_known(self):
+        self.note("unknown", 0.0)
+        self.assertEqual(self.log(), [])
+        self.note("unknown", 10.0)
+        self.note("idle", 20.0)
+        self.assertEqual(self.log(), [(None, "idle", None)])
+        self.note("unknown", 30.0, pane="w1:p2")
+        self.tracker.forget({"w1:p1"}, 40.0)  # closed before Herdr could classify it
+        self.assertEqual(len(self.log()), 1)
 
     def test_log_is_bounded(self):
         for i in range(hw.MAX_EVENTS * 2 + 10):
