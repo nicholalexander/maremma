@@ -299,3 +299,7 @@ The tests cover input parsing, the key and mouse handling, transcript parsing,
 background tasks and workflow runs, the event log, git and process parsing, and layout
 at several pane sizes in every view. They use temporary files and a local test socket,
 and do not need a running Herdr server.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
